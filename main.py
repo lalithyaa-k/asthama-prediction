@@ -11,33 +11,20 @@ MAX_K_FEATURES = 20
 MAX_PCA_COMPONENTS = 10
 
 
-def prepare_asthma_dataset(path: str):
-    """Load asthma_disease_data.csv and return features/target."""
+def load_dataset(path: str, target_column: str) -> tuple[pd.DataFrame, pd.Series]:
+    """Load a CSV dataset and split into features and target."""
     df = pd.read_csv(path)
 
-    X = df.drop(columns=["Diagnosis"])
-    y = df["Diagnosis"]
+    if target_column not in df.columns:
+        raise ValueError(f"Target column '{target_column}' was not found in {path}.")
 
-    return X, y
-
-
-def prepare_adult_dataset(path: str):
-    """Load adult23.csv, clean AFNOW target, and return features/target."""
-    df = pd.read_csv(path)
-
-    # Keep only valid AFNOW labels and map to binary target
-    df = df[~df["AFNOW"].isin([7, 9])].copy()
-    df["AFNOW"] = df["AFNOW"].map({1: 1, 2: 0})
-    df = df.dropna(subset=["AFNOW"])
-
-    X = df.drop(columns=["AFNOW"])
-    y = df["AFNOW"].astype(int)
-
+    X = df.drop(columns=[target_column])
+    y = df[target_column]
     return X, y
 
 
 def preprocess_features(X: pd.DataFrame) -> pd.DataFrame:
-    """One-hot encode and impute all missing feature values."""
+    """One-hot encode categorical columns and impute missing values with median."""
     X_encoded = pd.get_dummies(X, dummy_na=False)
 
     imputer = SimpleImputer(strategy="median")
@@ -46,37 +33,42 @@ def preprocess_features(X: pd.DataFrame) -> pd.DataFrame:
         columns=X_encoded.columns,
         index=X_encoded.index,
     )
-
     return X_imputed
 
 
-def create_dataset_variants(X_train: pd.DataFrame, y_train: pd.Series):
-    """Create WOS, WS, WPCA-WOS, WPCA-WS variants from the resampled train set."""
-    variants = {}
+def create_variants(X_train: pd.DataFrame, y_train: pd.Series) -> dict[str, pd.DataFrame]:
+    """Create WOS, WS, WPCA-WOS, and WPCA-WS dataset variants."""
+    variants: dict[str, pd.DataFrame] = {}
 
-    # WOS (without feature selection)
-    variants["WOS"] = X_train
+    # WOS: Without feature selection
+    variants["WOS"] = X_train.copy()
 
-    # WS (with feature selection)
+    # WS: With feature selection
     k_features = min(MAX_K_FEATURES, X_train.shape[1])
-    ws_selector = SelectKBest(score_func=f_classif, k=k_features)
-    variants["WS"] = ws_selector.fit_transform(X_train, y_train)
+    selector = SelectKBest(score_func=f_classif, k=k_features)
+    ws_array = selector.fit_transform(X_train, y_train)
+    ws_columns = X_train.columns[selector.get_support()]
+    variants["WS"] = pd.DataFrame(ws_array, columns=ws_columns)
 
-    # WPCA-WOS (PCA without feature selection)
-    pca_components = min(MAX_PCA_COMPONENTS, X_train.shape[1], X_train.shape[0])
+    # WPCA-WOS: PCA without feature selection
+    pca_components = min(MAX_PCA_COMPONENTS, X_train.shape[0], X_train.shape[1])
     pca = PCA(n_components=pca_components, random_state=RANDOM_STATE)
-    variants["WPCA-WOS"] = pca.fit_transform(X_train)
+    pca_array = pca.fit_transform(X_train)
+    pca_columns = [f"PC{i + 1}" for i in range(pca_components)]
+    variants["WPCA-WOS"] = pd.DataFrame(pca_array, columns=pca_columns)
 
-    # WPCA-WS (PCA with feature selection)
+    # WPCA-WS: PCA then feature selection
     k_features_pca = min(MAX_K_FEATURES, variants["WPCA-WOS"].shape[1])
     pca_selector = SelectKBest(score_func=f_classif, k=k_features_pca)
-    variants["WPCA-WS"] = pca_selector.fit_transform(variants["WPCA-WOS"], y_train)
+    pca_ws_array = pca_selector.fit_transform(variants["WPCA-WOS"], y_train)
+    pca_ws_columns = variants["WPCA-WOS"].columns[pca_selector.get_support()]
+    variants["WPCA-WS"] = pd.DataFrame(pca_ws_array, columns=pca_ws_columns)
 
     return variants
 
 
-def run_pipeline(name: str, X: pd.DataFrame, y: pd.Series):
-    """Run split -> SMOTE -> variant generation for one dataset."""
+def run_pipeline(name: str, X: pd.DataFrame, y: pd.Series) -> dict[str, pd.DataFrame]:
+    """Preprocess, split, apply SMOTE to train set, and generate dataset variants."""
     X_processed = preprocess_features(X)
 
     X_train, X_test, y_train, y_test = train_test_split(
@@ -87,26 +79,30 @@ def run_pipeline(name: str, X: pd.DataFrame, y: pd.Series):
         stratify=y,
     )
 
-    # SMOTE must happen only after missing-value handling
     smote = SMOTE(random_state=RANDOM_STATE)
     X_train_balanced, y_train_balanced = smote.fit_resample(X_train, y_train)
 
-    variants = create_dataset_variants(X_train_balanced, y_train_balanced)
+    variants = create_variants(X_train_balanced, y_train_balanced)
 
-    print(f"\n{name} original shape: {X.shape}")
-    print(f"{name} processed train shape: {X_train.shape}, test shape: {X_test.shape}")
-    print(f"{name} after SMOTE: {X_train_balanced.shape}")
+    print(f"\n{name} -> processed train shape: {X_train.shape}, test shape: {X_test.shape}")
+    print(f"{name} -> train shape after SMOTE: {X_train_balanced.shape}")
 
     return variants
 
 
-def main():
-    print("Loading datasets...")
-    X1, y1 = prepare_asthma_dataset("data/asthma_disease_data.csv")
-    X2, y2 = prepare_adult_dataset("data/adult23.csv")
+def main() -> None:
+    # Dataset 1: asthma_disease_data.csv with target Diagnosis
+    X1, y1 = load_dataset("data/asthma_disease_data.csv", "Diagnosis")
 
-    print("Dataset1 (asthma_disease_data) loaded.")
-    print("Dataset2 (adult23) loaded and AFNOW cleaned.")
+    # Dataset 2: adult23.csv with target AFNOW and required label cleanup
+    X2_raw, y2_raw = load_dataset("data/adult23.csv", "AFNOW")
+    df2 = X2_raw.copy()
+    df2["AFNOW"] = y2_raw
+    df2 = df2[~df2["AFNOW"].isin([7, 9])].copy()
+    df2["AFNOW"] = df2["AFNOW"].map({1: 1, 2: 0})
+    df2 = df2.dropna(subset=["AFNOW"])
+    X2 = df2.drop(columns=["AFNOW"])
+    y2 = df2["AFNOW"].astype(int)
 
     variants_1 = run_pipeline("Dataset1", X1, y1)
     variants_2 = run_pipeline("Dataset2", X2, y2)
@@ -116,8 +112,6 @@ def main():
         print(f"Dataset1 {variant_name}: {variants_1[variant_name].shape}")
     for variant_name in ["WOS", "WS", "WPCA-WOS", "WPCA-WS"]:
         print(f"Dataset2 {variant_name}: {variants_2[variant_name].shape}")
-
-    print("\nPipeline completed successfully.")
 
 
 if __name__ == "__main__":
