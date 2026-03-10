@@ -1,161 +1,124 @@
 import pandas as pd
-from sklearn.model_selection import train_test_split
 from imblearn.over_sampling import SMOTE
-from sklearn.feature_selection import SelectKBest, chi2
 from sklearn.decomposition import PCA
+from sklearn.feature_selection import SelectKBest, f_classif
+from sklearn.impute import SimpleImputer
+from sklearn.model_selection import train_test_split
 
-# -------------------------
+RANDOM_STATE = 42
+TEST_SIZE = 0.2
+MAX_K_FEATURES = 20
+MAX_PCA_COMPONENTS = 10
 
-# LOAD DATASETS
 
-# -------------------------
+def prepare_asthma_dataset(path: str):
+    """Load asthma_disease_data.csv and return features/target."""
+    df = pd.read_csv(path)
 
-print("Loading datasets...")
+    X = df.drop(columns=["Diagnosis"])
+    y = df["Diagnosis"]
 
-df1 = pd.read_csv("data/asthma_disease_data.csv")
-df2 = pd.read_csv("data/adult23.csv")
+    return X, y
 
-print("Dataset1 shape:", df1.shape)
-print("Dataset2 shape:", df2.shape)
 
-# -------------------------
+def prepare_adult_dataset(path: str):
+    """Load adult23.csv, clean AFNOW target, and return features/target."""
+    df = pd.read_csv(path)
 
-# DATASET 1 PROCESSING
+    # Keep only valid AFNOW labels and map to binary target
+    df = df[~df["AFNOW"].isin([7, 9])].copy()
+    df["AFNOW"] = df["AFNOW"].map({1: 1, 2: 0})
+    df = df.dropna(subset=["AFNOW"])
 
-# -------------------------
+    X = df.drop(columns=["AFNOW"])
+    y = df["AFNOW"].astype(int)
 
-print("\nProcessing Dataset 1...")
+    return X, y
 
-X1 = df1.drop("Diagnosis", axis=1)
-y1 = df1["Diagnosis"]
 
-# -------------------------
+def preprocess_features(X: pd.DataFrame) -> pd.DataFrame:
+    """One-hot encode and impute all missing feature values."""
+    X_encoded = pd.get_dummies(X, dummy_na=False)
 
-# DATASET 2 CLEANING
+    imputer = SimpleImputer(strategy="median")
+    X_imputed = pd.DataFrame(
+        imputer.fit_transform(X_encoded),
+        columns=X_encoded.columns,
+        index=X_encoded.index,
+    )
 
-# -------------------------
+    return X_imputed
 
-print("\nCleaning Dataset 2...")
 
-df2 = df2[~df2["AFNOW"].isin([7, 9])]
-df2["AFNOW"] = df2["AFNOW"].map({1:1, 2:0})
+def create_dataset_variants(X_train: pd.DataFrame, y_train: pd.Series):
+    """Create WOS, WS, WPCA-WOS, WPCA-WS variants from the resampled train set."""
+    variants = {}
 
-# remove rows where mapping created NaN
+    # WOS (without feature selection)
+    variants["WOS"] = X_train
 
-df2 = df2.dropna(subset=["AFNOW"])
+    # WS (with feature selection)
+    k_features = min(MAX_K_FEATURES, X_train.shape[1])
+    ws_selector = SelectKBest(score_func=f_classif, k=k_features)
+    variants["WS"] = ws_selector.fit_transform(X_train, y_train)
 
-X2 = df2.drop("AFNOW", axis=1)
-y2 = df2["AFNOW"]
+    # WPCA-WOS (PCA without feature selection)
+    pca_components = min(MAX_PCA_COMPONENTS, X_train.shape[1], X_train.shape[0])
+    pca = PCA(n_components=pca_components, random_state=RANDOM_STATE)
+    variants["WPCA-WOS"] = pca.fit_transform(X_train)
 
-# -------------------------
+    # WPCA-WS (PCA with feature selection)
+    k_features_pca = min(MAX_K_FEATURES, variants["WPCA-WOS"].shape[1])
+    pca_selector = SelectKBest(score_func=f_classif, k=k_features_pca)
+    variants["WPCA-WS"] = pca_selector.fit_transform(variants["WPCA-WOS"], y_train)
 
-# CONVERT CATEGORICAL TO NUMERIC
+    return variants
 
-# -------------------------
 
-print("\nEncoding categorical variables...")
+def run_pipeline(name: str, X: pd.DataFrame, y: pd.Series):
+    """Run split -> SMOTE -> variant generation for one dataset."""
+    X_processed = preprocess_features(X)
 
-X1 = pd.get_dummies(X1)
-X2 = pd.get_dummies(X2)
+    X_train, X_test, y_train, y_test = train_test_split(
+        X_processed,
+        y,
+        test_size=TEST_SIZE,
+        random_state=RANDOM_STATE,
+        stratify=y,
+    )
 
-# -------------------------
+    # SMOTE must happen only after missing-value handling
+    smote = SMOTE(random_state=RANDOM_STATE)
+    X_train_balanced, y_train_balanced = smote.fit_resample(X_train, y_train)
 
-# TRAIN TEST SPLIT
+    variants = create_dataset_variants(X_train_balanced, y_train_balanced)
 
-# -------------------------
+    print(f"\n{name} original shape: {X.shape}")
+    print(f"{name} processed train shape: {X_train.shape}, test shape: {X_test.shape}")
+    print(f"{name} after SMOTE: {X_train_balanced.shape}")
 
-print("\nSplitting datasets...")
+    return variants
 
-X_train1, X_test1, y_train1, y_test1 = train_test_split(
-X1, y1, test_size=0.2, random_state=42
-)
 
-X_train2, X_test2, y_train2, y_test2 = train_test_split(
-X2, y2, test_size=0.2, random_state=42
-)
+def main():
+    print("Loading datasets...")
+    X1, y1 = prepare_asthma_dataset("data/asthma_disease_data.csv")
+    X2, y2 = prepare_adult_dataset("data/adult23.csv")
 
-# -------------------------
+    print("Dataset1 (asthma_disease_data) loaded.")
+    print("Dataset2 (adult23) loaded and AFNOW cleaned.")
 
-# APPLY SMOTE
+    variants_1 = run_pipeline("Dataset1", X1, y1)
+    variants_2 = run_pipeline("Dataset2", X2, y2)
 
-# -------------------------
+    print("\n------ FINAL DATASET SHAPES (8 TOTAL) ------")
+    for variant_name in ["WOS", "WS", "WPCA-WOS", "WPCA-WS"]:
+        print(f"Dataset1 {variant_name}: {variants_1[variant_name].shape}")
+    for variant_name in ["WOS", "WS", "WPCA-WOS", "WPCA-WS"]:
+        print(f"Dataset2 {variant_name}: {variants_2[variant_name].shape}")
 
-print("\nApplying SMOTE...")
+    print("\nPipeline completed successfully.")
 
-smote = SMOTE(random_state=42)
 
-X_train1, y_train1 = smote.fit_resample(X_train1, y_train1)
-X_train2, y_train2 = smote.fit_resample(X_train2, y_train2)
-
-print("Dataset1 after SMOTE:", X_train1.shape)
-print("Dataset2 after SMOTE:", X_train2.shape)
-
-# -------------------------
-
-# WOS
-
-# -------------------------
-
-print("\nCreating WOS datasets...")
-
-X1_WOS = X_train1
-X2_WOS = X_train2
-
-# -------------------------
-
-# WS
-
-# -------------------------
-
-print("Creating WS datasets...")
-
-selector = SelectKBest(score_func=chi2, k=20)
-
-X1_WS = selector.fit_transform(X_train1, y_train1)
-X2_WS = selector.fit_transform(X_train2, y_train2)
-
-# -------------------------
-
-# PCA
-
-# -------------------------
-
-print("Creating PCA datasets...")
-
-pca = PCA(n_components=10)
-
-X1_PCA = pca.fit_transform(X_train1)
-X2_PCA = pca.fit_transform(X_train2)
-
-# -------------------------
-
-# PCA + WS
-
-# -------------------------
-
-print("Creating PCA + Selection datasets...")
-
-X1_PCA_WS = selector.fit_transform(X1_PCA, y_train1)
-X2_PCA_WS = selector.fit_transform(X2_PCA, y_train2)
-
-# -------------------------
-
-# VERIFY DATASETS
-
-# -------------------------
-
-print("\n------ DATASET SHAPES ------")
-
-print("Dataset1 WOS:", X1_WOS.shape)
-print("Dataset1 WS:", X1_WS.shape)
-print("Dataset1 PCA:", X1_PCA.shape)
-print("Dataset1 PCA_WS:", X1_PCA_WS.shape)
-
-print()
-
-print("Dataset2 WOS:", X2_WOS.shape)
-print("Dataset2 WS:", X2_WS.shape)
-print("Dataset2 PCA:", X2_PCA.shape)
-print("Dataset2 PCA_WS:", X2_PCA_WS.shape)
-
-print("\n8 datasets created successfully.")
+if __name__ == "__main__":
+    main()
